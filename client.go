@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,7 +15,8 @@ import (
 
 // Config for the application-facing SDK.
 type Config struct {
-	ServiceURL     string // host:port of Proxy (prod) or Broker (dev)
+	// ServiceURL is Proxy (prod) or Broker (dev). Prefer absolute om://host:port; bare host:port also ok.
+	ServiceURL     string
 	AuthToken      string
 	MaxPending     int
 	DialTimeout    time.Duration
@@ -39,6 +41,19 @@ func (c *Config) defaults() {
 	if c.ClientVersion == "" {
 		c.ClientVersion = "open-message-client-go/0.1"
 	}
+	c.ServiceURL = dialAddr(c.ServiceURL)
+}
+
+// dialAddr normalizes ServiceURL / Lookup brokerUrl to a TCP dial target.
+func dialAddr(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, p := range []string{"om://", "OM://", "tcp://", "TCP://"} {
+		if strings.HasPrefix(s, p) {
+			s = s[len(p):]
+			break
+		}
+	}
+	return strings.TrimSuffix(s, "/")
 }
 
 // Client is the open-message SDK entrypoint.
@@ -55,6 +70,9 @@ type Client struct {
 // Connect dials ServiceURL and completes Connect handshake.
 func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	cfg.defaults()
+	if cfg.ServiceURL == "" {
+		return nil, errors.New("ServiceURL required (Proxy host:port)")
+	}
 	d := net.Dialer{Timeout: cfg.DialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", cfg.ServiceURL)
 	if err != nil {
@@ -164,6 +182,7 @@ func (c *Client) Lookup(ctx context.Context, topic string) (string, error) {
 }
 
 func (c *Client) reconnect(ctx context.Context, addr string) error {
+	addr = dialAddr(addr)
 	d := net.Dialer{Timeout: c.cfg.DialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
