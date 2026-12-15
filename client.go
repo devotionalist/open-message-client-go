@@ -62,6 +62,9 @@ type Client struct {
 	conn   net.Conn
 	mu     sync.Mutex
 	req    atomic.Uint64
+	// Pulsar-style: client-generated producer/consumer ids (unique within this Client).
+	producerIDGen atomic.Uint64
+	consumerIDGen atomic.Uint64
 	wait   map[uint64]chan wire.Frame
 	inbox  chan wire.Frame
 	closed chan struct{}
@@ -215,9 +218,12 @@ type Producer struct {
 }
 
 func (c *Client) CreateProducer(ctx context.Context, topic, name string, idempotent bool) (*Producer, error) {
+	pid := c.producerIDGen.Add(1)
 	var last error
 	for i := 0; i < c.cfg.MaxRetries; i++ {
-		body, _ := wire.EncodeBody(wire.ProducerBody{Topic: topic, ProducerName: name, EnableIdempotency: idempotent})
+		body, _ := wire.EncodeBody(wire.ProducerBody{
+			Topic: topic, ProducerName: name, ProducerID: pid, EnableIdempotency: idempotent,
+		})
 		fr, err := c.roundTrip(ctx, wire.Header{Type: wire.TypeProducer, Body: body}, nil)
 		if err != nil {
 			last = err
@@ -238,8 +244,12 @@ func (c *Client) CreateProducer(ctx context.Context, topic, name string, idempot
 			return nil, fmt.Errorf("producer: %s", fr.Header.BrokerErr)
 		}
 		sb, _ := wire.DecodeBody[wire.ProducerSuccessBody](fr.Header)
+		id := sb.ProducerID
+		if id == 0 {
+			id = pid
+		}
 		return &Producer{
-			c: c, topic: topic, name: name, id: sb.ProducerID,
+			c: c, topic: topic, name: name, id: id,
 			idempotent: idempotent, pending: make(chan struct{}, c.cfg.MaxPending),
 		}, nil
 	}
@@ -299,10 +309,11 @@ func (c *Client) Subscribe(ctx context.Context, topic, sub, mode string) (*Consu
 	if mode == "" {
 		mode = "Exclusive"
 	}
+	cid := c.consumerIDGen.Add(1)
 	var last error
 	for i := 0; i < c.cfg.MaxRetries; i++ {
 		body, _ := wire.EncodeBody(wire.SubscribeBody{
-			Topic: topic, Subscription: sub, Mode: mode, InitialPosition: "Earliest",
+			Topic: topic, Subscription: sub, Mode: mode, InitialPosition: "Earliest", ConsumerID: cid,
 		})
 		fr, err := c.roundTrip(ctx, wire.Header{Type: wire.TypeSubscribe, Body: body}, nil)
 		if err != nil {
@@ -324,7 +335,11 @@ func (c *Client) Subscribe(ctx context.Context, topic, sub, mode string) (*Consu
 			return nil, fmt.Errorf("subscribe: %s", fr.Header.BrokerErr)
 		}
 		sb, _ := wire.DecodeBody[wire.SubscribeSuccessBody](fr.Header)
-		return &Consumer{c: c, id: sb.ConsumerID, topic: topic, sub: sub}, nil
+		id := sb.ConsumerID
+		if id == 0 {
+			id = cid
+		}
+		return &Consumer{c: c, id: id, topic: topic, sub: sub}, nil
 	}
 	return nil, last
 }
