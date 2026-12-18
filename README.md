@@ -13,39 +13,46 @@ User docs: [produce](https://github.com/devotionalist/open-message/blob/master/d
 go get github.com/devotionalist/open-message-client-go@latest
 ```
 
+## Layout
+
+| File | Role |
+|---|---|
+| `client.go` | Config, Connect, Lookup, Message |
+| `admin.go` | Topic metadata + physical name mapping |
+| `producer.go` | `CreateProducer` / `Send` / `SendWithKey` |
+| `consumer.go` | `Subscribe` / `Flow` / `Receive` / `Ack` |
+| `router.go` | Key / round-robin routing |
+| `wire/` | Framing |
+
+`CreateProducer` / `Subscribe` use the **logical topic** on one Proxy session; partition fan-out is handled by Proxy.
+
 ## Usage
 
 ```go
 import om "github.com/devotionalist/open-message-client-go"
 
 c, err := om.Connect(ctx, om.Config{
-  ServiceURL: "om://proxy.example:6650", // absolute Proxy URL; do not hard-code Broker
+  ServiceURL: "om://proxy.example:6650", // required: Proxy only (never Broker data plane)
+  AdminURL:   "http://admin.example:8080", // topic metadata (or derived :8080)
   AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
-  // Optional client batching (N messages → one ledger entry):
-  // BatchLinger: 10 * time.Millisecond,
-  // BatchMaxMessages: 32,
+  // Batching ON by default. Opt out: DisableBatching: true,
 })
-p, err := c.CreateProducer(ctx, "tenant/ns/topic", "my-producer", true)
+p, err := c.CreateProducer(ctx, "tenant/ns/topic", "my-producer", true, nil)
 mid, err := p.Send(ctx, []byte("payload"))
-// mid.LedgerID, mid.EntryID, mid.BatchIndex
+_, err = p.SendWithKey(ctx, "order-1", []byte("payload"))
+p.Flush()
 
 co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
 _ = co.Flow(ctx, 10)
 msg, err := co.Receive(ctx)
-_ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
+_ = co.AckCumulative(ctx, msg)
 ```
-
-## BatchSend
-
-When `BatchLinger > 0` or `BatchMaxMessages > 1`, `Send` coalesces into wire `BatchSend`.
-The Broker packs N bodies into **one** ledger entry; receipts share `(ledgerId, entryId)` with `batchIndex`.
-Call `Flush()` to drain a partial linger buffer. `MaxPending` counts in-flight BatchSend frames (one slot per pack).
 
 ## API (v0.1)
 
-`Connect` · `Lookup` · `CreateProducer` / `Send` / `Flush` · `Subscribe` / `Flow` / `Receive` / `AckCumulative`
+`Connect` · `Lookup` · `CreateProducer` / `Send` / `SendWithKey` / `Flush` · `Subscribe` / `Flow` / `Receive` / `AckCumulative` · `GetNumPartitions`
 
-Delivery semantics: at-least-once; idempotent produce only within documented stages — see open-message user docs. **Do not claim exactly-once.**
+Delivery semantics: at-least-once; idempotent produce only within documented stages. **Do not claim exactly-once.**
 
 ## Develop
 

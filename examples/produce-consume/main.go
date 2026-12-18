@@ -15,13 +15,17 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	c, err := om.Connect(ctx, om.Config{ServiceURL: url, AuthToken: os.Getenv("OM_AUTH_TOKEN")})
+	c, err := om.Connect(ctx, om.Config{
+		ServiceURL: url,
+		AdminURL:   env("OM_ADMIN_URL", "http://127.0.0.1:8080"),
+		AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
+	})
 	if err != nil {
 		fatal(err)
 	}
 	defer c.Close()
 
-	p, err := c.CreateProducer(ctx, topic, "demo-producer", true)
+	p, err := c.CreateProducer(ctx, topic, "demo-producer", true, nil)
 	if err != nil {
 		fatal(err)
 	}
@@ -35,6 +39,7 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	defer co.Close()
 	if err := co.Flow(ctx, 10); err != nil {
 		fatal(err)
 	}
@@ -43,7 +48,7 @@ func main() {
 		fatal(err)
 	}
 	fmt.Printf("got %q at %d:%d\n", string(msg.Payload), msg.LedgerID, msg.EntryID)
-	if err := co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID)); err != nil {
+	if err := co.AckCumulative(ctx, msg); err != nil {
 		fatal(err)
 	}
 	fmt.Println("customer-acceptance: PASS")

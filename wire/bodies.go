@@ -36,8 +36,9 @@ type ProducerSuccessBody struct {
 }
 
 type SendBody struct {
-	ProducerID uint64 `json:"producerId"`
-	SequenceID uint64 `json:"sequenceId"`
+	ProducerID    uint64 `json:"producerId"`
+	SequenceID    uint64 `json:"sequenceId"`
+	PartitionKey  string `json:"partitionKey,omitempty"`
 }
 
 type SendReceiptBody struct {
