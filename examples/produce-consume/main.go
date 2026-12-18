@@ -25,11 +25,11 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	lid, eid, err := p.Send(ctx, []byte("hello-open-message"))
+	mid, err := p.Send(ctx, []byte("hello-open-message"))
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("receipt ledger=%d entry=%d\n", lid, eid)
+	fmt.Printf("receipt ledger=%d entry=%d batchIndex=%d\n", mid.LedgerID, mid.EntryID, mid.BatchIndex)
 
 	co, err := c.Subscribe(ctx, topic, env("OM_SUB", "demo-sub"), "Exclusive")
 	if err != nil {

@@ -54,6 +54,39 @@ type SendErrorBody struct {
 	Message    string    `json:"message"`
 }
 
+// BatchSendItem is one message descriptor inside BatchSend.messages[].
+type BatchSendItem struct {
+	SequenceID uint64 `json:"sequenceId"`
+	PayloadLen uint32 `json:"payloadLen"`
+}
+
+// BatchSendBody is the BatchSend header body (payload = concatenated message bodies).
+type BatchSendBody struct {
+	ProducerID uint64          `json:"producerId"`
+	Messages   []BatchSendItem `json:"messages"`
+}
+
+// BatchSendResult is one entry in BatchSendReceipt / BatchSendError results[].
+type BatchSendResult struct {
+	SequenceID uint64 `json:"sequenceId"`
+	LedgerID   uint64 `json:"ledgerId"`
+	EntryID    uint64 `json:"entryId"`
+	BatchIndex uint32 `json:"batchIndex"`
+}
+
+type BatchSendReceiptBody struct {
+	ProducerID uint64            `json:"producerId"`
+	Results    []BatchSendResult `json:"results"`
+}
+
+type BatchSendErrorBody struct {
+	ProducerID uint64            `json:"producerId"`
+	SequenceID uint64            `json:"sequenceId,omitempty"`
+	Code       ErrorCode         `json:"code"`
+	Message    string            `json:"message"`
+	Results    []BatchSendResult `json:"results"`
+}
+
 type SubscribeBody struct {
 	Topic           string `json:"topic"`
 	Subscription    string `json:"subscription"`
@@ -77,6 +110,7 @@ type MessageBody struct {
 	LedgerID   uint64 `json:"ledgerId"`
 	EntryID    uint64 `json:"entryId"`
 	Redelivery uint32 `json:"redelivery"`
+	BatchIndex *uint32 `json:"batchIndex,omitempty"`
 }
 
 type AckBody struct {

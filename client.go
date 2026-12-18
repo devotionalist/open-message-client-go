@@ -23,6 +23,12 @@ type Config struct {
 	RequestTimeout time.Duration
 	MaxRetries     int
 	ClientVersion  string
+	// BatchLinger >0 enables auto BatchSend coalesce (N messages → one ledger entry).
+	BatchLinger time.Duration
+	// BatchMaxMessages caps messages per BatchSend (default 32 when batching).
+	BatchMaxMessages int
+	// BatchMaxBytes caps total payload bytes per BatchSend (0 = unlimited).
+	BatchMaxBytes int
 }
 
 func (c *Config) defaults() {
@@ -41,7 +47,21 @@ func (c *Config) defaults() {
 	if c.ClientVersion == "" {
 		c.ClientVersion = "open-message-client-go/0.1"
 	}
+	if c.batching() && c.BatchMaxMessages <= 0 {
+		c.BatchMaxMessages = 32
+	}
 	c.ServiceURL = dialAddr(c.ServiceURL)
+}
+
+func (c *Config) batching() bool {
+	return c.BatchLinger > 0 || c.BatchMaxMessages > 1
+}
+
+// MessageID is the durable identity of a produced or consumed message.
+type MessageID struct {
+	LedgerID   uint64
+	EntryID    uint64
+	BatchIndex uint32
 }
 
 // dialAddr normalizes ServiceURL / Lookup brokerUrl to a TCP dial target.
@@ -206,7 +226,18 @@ func (c *Client) reconnect(ctx context.Context, addr string) error {
 	return err
 }
 
-// Producer sends messages with optional idempotency.
+type batchWaiter struct {
+	seq     uint64
+	payload []byte
+	res     chan batchOutcome
+}
+
+type batchOutcome struct {
+	id  MessageID
+	err error
+}
+
+// Producer sends messages with optional idempotency and BatchSend linger.
 type Producer struct {
 	c          *Client
 	topic      string
@@ -215,6 +246,16 @@ type Producer struct {
 	idempotent bool
 	seq        atomic.Uint64
 	pending    chan struct{}
+	batching   bool
+	maxMsgs    int
+	maxBytes   int
+	linger     time.Duration
+
+	batchMu    sync.Mutex
+	batchBuf   []batchWaiter
+	batchBytes int
+	batchTimer *time.Timer
+	flushing   bool
 }
 
 func (c *Client) CreateProducer(ctx context.Context, topic, name string, idempotent bool) (*Producer, error) {
@@ -251,17 +292,174 @@ func (c *Client) CreateProducer(ctx context.Context, topic, name string, idempot
 		return &Producer{
 			c: c, topic: topic, name: name, id: id,
 			idempotent: idempotent, pending: make(chan struct{}, c.cfg.MaxPending),
+			batching: c.cfg.batching(), maxMsgs: c.cfg.BatchMaxMessages,
+			maxBytes: c.cfg.BatchMaxBytes, linger: c.cfg.BatchLinger,
 		}, nil
 	}
 	return nil, last
 }
 
-func (p *Producer) Send(ctx context.Context, payload []byte) (ledgerID, entryID uint64, err error) {
+// Send publishes one message. With BatchLinger / BatchMaxMessages set, messages are
+// coalesced into BatchSend (one ledger entry) and MessageID.BatchIndex is set.
+func (p *Producer) Send(ctx context.Context, payload []byte) (MessageID, error) {
+	if !p.batching {
+		return p.sendOne(ctx, payload)
+	}
+	res := make(chan batchOutcome, 1)
+	seq := p.seq.Add(1)
+	p.batchMu.Lock()
+	p.batchBuf = append(p.batchBuf, batchWaiter{seq: seq, payload: append([]byte(nil), payload...), res: res})
+	p.batchBytes += len(payload)
+	full := len(p.batchBuf) >= p.maxMsgs ||
+		(p.maxBytes > 0 && p.batchBytes >= p.maxBytes)
+	if full {
+		p.armFlushLocked()
+	} else if p.linger > 0 && p.batchTimer == nil && !p.flushing {
+		p.batchTimer = time.AfterFunc(p.linger, func() {
+			p.batchMu.Lock()
+			p.armFlushLocked()
+			p.batchMu.Unlock()
+		})
+	}
+	p.batchMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return MessageID{}, ctx.Err()
+	case out := <-res:
+		return out.id, out.err
+	}
+}
+
+// Flush sends any linger-buffered messages immediately (no-op when batching is off).
+func (p *Producer) Flush() {
+	if !p.batching {
+		return
+	}
+	p.batchMu.Lock()
+	p.armFlushLocked()
+	p.batchMu.Unlock()
+}
+
+// armFlushLocked takes the current batch buffer and starts an async BatchSend flush.
+// Caller must hold batchMu.
+func (p *Producer) armFlushLocked() {
+	if p.batchTimer != nil {
+		p.batchTimer.Stop()
+		p.batchTimer = nil
+	}
+	if len(p.batchBuf) == 0 || p.flushing {
+		return
+	}
+	items := p.batchBuf
+	p.batchBuf = nil
+	p.batchBytes = 0
+	p.flushing = true
+	go p.flushBatch(items)
+}
+
+func (p *Producer) flushBatch(items []batchWaiter) {
+	defer func() {
+		p.batchMu.Lock()
+		p.flushing = false
+		if len(p.batchBuf) > 0 {
+			full := len(p.batchBuf) >= p.maxMsgs ||
+				(p.maxBytes > 0 && p.batchBytes >= p.maxBytes)
+			if full || p.linger == 0 {
+				p.armFlushLocked()
+			} else if p.batchTimer == nil {
+				p.batchTimer = time.AfterFunc(p.linger, func() {
+					p.batchMu.Lock()
+					p.armFlushLocked()
+					p.batchMu.Unlock()
+				})
+			}
+		}
+		p.batchMu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), p.c.cfg.RequestTimeout)
+	defer cancel()
 	select {
 	case p.pending <- struct{}{}:
 		defer func() { <-p.pending }()
 	case <-ctx.Done():
-		return 0, 0, ctx.Err()
+		for _, it := range items {
+			it.res <- batchOutcome{err: ctx.Err()}
+		}
+		return
+	}
+
+	results, err := p.batchSendRoundTrip(ctx, items)
+	if err != nil {
+		for _, it := range items {
+			it.res <- batchOutcome{err: err}
+		}
+		return
+	}
+	bySeq := make(map[uint64]wire.BatchSendResult, len(results))
+	for _, r := range results {
+		bySeq[r.SequenceID] = r
+	}
+	for i, it := range items {
+		if r, ok := bySeq[it.seq]; ok {
+			it.res <- batchOutcome{id: MessageID{LedgerID: r.LedgerID, EntryID: r.EntryID, BatchIndex: r.BatchIndex}}
+		} else {
+			it.res <- batchOutcome{id: MessageID{BatchIndex: uint32(i)}, err: fmt.Errorf("batch: missing result for seq %d", it.seq)}
+		}
+	}
+}
+
+func (p *Producer) batchSendRoundTrip(ctx context.Context, items []batchWaiter) ([]wire.BatchSendResult, error) {
+	var last error
+	for attempt := 0; attempt < p.c.cfg.MaxRetries; attempt++ {
+		msgs := make([]wire.BatchSendItem, len(items))
+		var payload []byte
+		for i, it := range items {
+			msgs[i] = wire.BatchSendItem{SequenceID: it.seq, PayloadLen: uint32(len(it.payload))}
+			payload = append(payload, it.payload...)
+		}
+		body, _ := wire.EncodeBody(wire.BatchSendBody{ProducerID: p.id, Messages: msgs})
+		fr, err := p.c.roundTrip(ctx, wire.Header{Type: wire.TypeBatchSend, Body: body}, payload)
+		if err != nil {
+			last = err
+			time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+			continue
+		}
+		if fr.Header.Type == wire.TypeBatchSendReceipt {
+			rb, _ := wire.DecodeBody[wire.BatchSendReceiptBody](fr.Header)
+			return rb.Results, nil
+		}
+		eb, _ := wire.DecodeBody[wire.BatchSendErrorBody](fr.Header)
+		code := eb.Code
+		if code == "" {
+			code = fr.Header.BrokerErr
+		}
+		if code.Retryable() {
+			last = fmt.Errorf("%s: %s", code, eb.Message)
+			if code == wire.NotOwner {
+				if url, lerr := p.c.Lookup(ctx, p.topic); lerr == nil && url != "" {
+					_ = p.c.reconnect(ctx, url)
+					np, perr := p.c.CreateProducer(ctx, p.topic, p.name, p.idempotent)
+					if perr == nil {
+						p.id = np.id
+					}
+				}
+			}
+			time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+			continue
+		}
+		return nil, fmt.Errorf("batch send: %s %s", code, eb.Message)
+	}
+	return nil, last
+}
+
+func (p *Producer) sendOne(ctx context.Context, payload []byte) (MessageID, error) {
+	select {
+	case p.pending <- struct{}{}:
+		defer func() { <-p.pending }()
+	case <-ctx.Done():
+		return MessageID{}, ctx.Err()
 	}
 	seq := p.seq.Add(1)
 	var last error
@@ -275,7 +473,7 @@ func (p *Producer) Send(ctx context.Context, payload []byte) (ledgerID, entryID 
 		}
 		if fr.Header.Type == wire.TypeSendReceipt {
 			rb, _ := wire.DecodeBody[wire.SendReceiptBody](fr.Header)
-			return rb.LedgerID, rb.EntryID, nil
+			return MessageID{LedgerID: rb.LedgerID, EntryID: rb.EntryID}, nil
 		}
 		eb, _ := wire.DecodeBody[wire.SendErrorBody](fr.Header)
 		if eb.Code.Retryable() || fr.Header.BrokerErr.Retryable() {
@@ -292,9 +490,9 @@ func (p *Producer) Send(ctx context.Context, payload []byte) (ledgerID, entryID 
 			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
 			continue
 		}
-		return 0, 0, fmt.Errorf("send: %s %s", eb.Code, eb.Message)
+		return MessageID{}, fmt.Errorf("send: %s %s", eb.Code, eb.Message)
 	}
-	return 0, 0, last
+	return MessageID{}, last
 }
 
 // Consumer receives messages with Flow permits.
@@ -357,11 +555,13 @@ func (co *Consumer) Flow(ctx context.Context, permits int32) error {
 	return err
 }
 
-// Message is a delivered payload with MessageID (ledgerId, entryId).
+// Message is a delivered payload with MessageID (ledgerId, entryId[, batchIndex]).
 type Message struct {
-	LedgerID uint64
-	EntryID  uint64
-	Payload  []byte
+	LedgerID   uint64
+	EntryID    uint64
+	BatchIndex uint32
+	HasBatch   bool
+	Payload    []byte
 }
 
 func (co *Consumer) Receive(ctx context.Context) (Message, error) {
@@ -370,7 +570,12 @@ func (co *Consumer) Receive(ctx context.Context) (Message, error) {
 		return Message{}, ctx.Err()
 	case fr := <-co.c.inbox:
 		mb, _ := wire.DecodeBody[wire.MessageBody](fr.Header)
-		return Message{LedgerID: mb.LedgerID, EntryID: mb.EntryID, Payload: fr.Payload}, nil
+		msg := Message{LedgerID: mb.LedgerID, EntryID: mb.EntryID, Payload: fr.Payload}
+		if mb.BatchIndex != nil {
+			msg.BatchIndex = *mb.BatchIndex
+			msg.HasBatch = true
+		}
+		return msg, nil
 	}
 }
 
