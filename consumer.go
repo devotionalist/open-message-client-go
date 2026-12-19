@@ -34,6 +34,7 @@ type topicReader struct {
 	id    uint64
 	topic string
 	sub   string
+	inbox <-chan wire.Frame
 }
 
 func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (*topicReader, error) {
@@ -41,6 +42,7 @@ func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (
 		mode = "Exclusive"
 	}
 	cid := c.consumerIDGen.Add(1)
+	inbox := c.registerConsumer(cid)
 	var last error
 	for i := 0; i < c.cfg.MaxRetries; i++ {
 		body, _ := wire.EncodeBody(wire.SubscribeBody{
@@ -63,6 +65,7 @@ func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (
 			continue
 		}
 		if fr.Header.BrokerErr != "" && fr.Header.BrokerErr != wire.OK {
+			c.unregisterConsumer(cid)
 			return nil, fmt.Errorf("subscribe: %s", fr.Header.BrokerErr)
 		}
 		sb, _ := wire.DecodeBody[wire.SubscribeSuccessBody](fr.Header)
@@ -70,8 +73,10 @@ func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (
 		if id == 0 {
 			id = cid
 		}
-		return &topicReader{c: c, id: id, topic: topic, sub: sub}, nil
+		c.rebindConsumer(cid, id)
+		return &topicReader{c: c, id: id, topic: topic, sub: sub, inbox: inbox}, nil
 	}
+	c.unregisterConsumer(cid)
 	return nil, last
 }
 
@@ -88,13 +93,16 @@ func (co *topicReader) Flow(ctx context.Context, permits int32) error {
 	return err
 }
 
-
-
+// Receive waits for the next Message addressed to this consumerId.
+//
+// Steps: wait on this reader's inbox or ctx/Client close; decode ledger/entry/batchIndex.
 func (co *topicReader) Receive(ctx context.Context) (Message, error) {
 	select {
 	case <-ctx.Done():
 		return Message{}, ctx.Err()
-	case fr := <-co.c.inbox:
+	case <-co.c.closed:
+		return Message{}, fmt.Errorf("client closed")
+	case fr := <-co.inbox:
 		mb, _ := wire.DecodeBody[wire.MessageBody](fr.Header)
 		msg := Message{LedgerID: mb.LedgerID, EntryID: mb.EntryID, Payload: fr.Payload}
 		if mb.BatchIndex != nil {
@@ -226,6 +234,9 @@ func (c *Consumer) Close() {
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
+		}
+		for _, rd := range c.readers {
+			rd.c.unregisterConsumer(rd.id)
 		}
 		for _, cli := range c.clients {
 			cli.Close()

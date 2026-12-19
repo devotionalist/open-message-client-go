@@ -89,18 +89,23 @@ func dialAddr(raw string) string {
 	return strings.TrimSuffix(s, "/")
 }
 
+// consumerInboxSize is the per-consumer Message queue depth on one Client session.
+const consumerInboxSize = 256
+
 // Client is the open-message SDK entrypoint.
 type Client struct {
-	cfg    Config
-	conn   net.Conn
-	mu     sync.Mutex
-	req    atomic.Uint64
+	cfg  Config
+	conn net.Conn
+	mu   sync.Mutex
+	req  atomic.Uint64
 	// Pulsar-style: client-generated producer/consumer ids (unique within this Client).
 	producerIDGen atomic.Uint64
 	consumerIDGen atomic.Uint64
-	wait   map[uint64]chan wire.Frame
-	inbox  chan wire.Frame
-	closed chan struct{}
+	wait          map[uint64]chan wire.Frame
+	inboxMu       sync.Mutex
+	// inboxes maps consumerId → Message frames for that consumer on this connection.
+	inboxes map[uint64]chan wire.Frame
+	closed  chan struct{}
 }
 
 // Connect dials ServiceURL and completes Connect handshake.
@@ -116,9 +121,9 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	c := &Client{
 		cfg: cfg, conn: conn,
-		wait:   map[uint64]chan wire.Frame{},
-		inbox:  make(chan wire.Frame, 256),
-		closed: make(chan struct{}),
+		wait:    map[uint64]chan wire.Frame{},
+		inboxes: map[uint64]chan wire.Frame{},
+		closed:  make(chan struct{}),
 	}
 	go c.readLoop()
 	body, _ := wire.EncodeBody(wire.ConnectBody{
@@ -154,9 +159,7 @@ func (c *Client) readLoop() {
 			return
 		}
 		if fr.Header.Type == wire.TypeMessage {
-			select {
-			case c.inbox <- fr:
-			case <-c.closed:
+			if !c.deliverMessage(fr) {
 				return
 			}
 			continue
@@ -204,6 +207,73 @@ func (c *Client) roundTrip(ctx context.Context, h wire.Header, payload []byte) (
 		return wire.Frame{}, context.DeadlineExceeded
 	case fr := <-ch:
 		return fr, nil
+	}
+}
+
+// registerConsumer allocates the Message queue for consumerId on this connection.
+//
+// Steps:
+// 1. Create a bounded inbox when id is new.
+// 2. Return the existing inbox when id is already registered (Subscribe retry).
+//
+// Call this before sending Subscribe so a Message that arrives with SubscribeSuccess
+// cannot land before the queue exists.
+func (c *Client) registerConsumer(id uint64) chan wire.Frame {
+	c.inboxMu.Lock()
+	defer c.inboxMu.Unlock()
+	if ch, ok := c.inboxes[id]; ok {
+		return ch
+	}
+	ch := make(chan wire.Frame, consumerInboxSize)
+	c.inboxes[id] = ch
+	return ch
+}
+
+// rebindConsumer moves the Message queue from oldID to newID when the broker echoes a different id.
+//
+// Steps: if ids match or newID is 0, return; otherwise point newID at the old inbox and drop oldID.
+func (c *Client) rebindConsumer(oldID, newID uint64) {
+	if newID == 0 || newID == oldID {
+		return
+	}
+	c.inboxMu.Lock()
+	defer c.inboxMu.Unlock()
+	ch, ok := c.inboxes[oldID]
+	if !ok {
+		return
+	}
+	delete(c.inboxes, oldID)
+	c.inboxes[newID] = ch
+}
+
+// unregisterConsumer drops the Message queue for consumerId after Subscribe fails or the consumer closes.
+func (c *Client) unregisterConsumer(id uint64) {
+	c.inboxMu.Lock()
+	delete(c.inboxes, id)
+	c.inboxMu.Unlock()
+}
+
+// deliverMessage routes one Message frame to the inbox registered for body.consumerId.
+//
+// Steps:
+// 1. Decode consumerId from the frame body.
+// 2. Look up that consumer's inbox; drop the frame when no consumer is registered.
+// 3. Block until the inbox accepts the frame or the Client is closed.
+//
+// Returns false when the Client is closed so the read loop can exit.
+func (c *Client) deliverMessage(fr wire.Frame) bool {
+	mb, _ := wire.DecodeBody[wire.MessageBody](fr.Header)
+	c.inboxMu.Lock()
+	ch := c.inboxes[mb.ConsumerID]
+	c.inboxMu.Unlock()
+	if ch == nil {
+		return true
+	}
+	select {
+	case ch <- fr:
+		return true
+	case <-c.closed:
+		return false
 	}
 }
 

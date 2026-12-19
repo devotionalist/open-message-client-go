@@ -24,7 +24,7 @@ go get github.com/devotionalist/open-message-client-go@latest
 | `router.go` | Key / round-robin routing |
 | `wire/` | Framing |
 
-`CreateProducer` / `Subscribe` use the **logical topic** on one Proxy session; partition fan-out is handled by Proxy.
+`CreateProducer` / `Subscribe` use the **logical topic** on one Proxy session; partition fan-out is handled by Proxy. The same Client may open multiple producers and consumers; Message frames are demuxed by `consumerId`.
 
 ## Usage
 
