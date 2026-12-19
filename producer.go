@@ -58,24 +58,24 @@ type topicWriter struct {
 func (c *Client) openTopicWriter(ctx context.Context, topic, name string, idempotent bool) (*topicWriter, error) {
 	pid := c.producerIDGen.Add(1)
 	var last error
-	for i := 0; i < c.cfg.MaxRetries; i++ {
+	deadline := c.retryDeadline()
+	for i := 0; c.retryPending(deadline); i++ {
 		body, _ := wire.EncodeBody(wire.ProducerBody{
 			Topic: topic, ProducerName: name, ProducerID: pid, EnableIdempotency: idempotent,
 		})
 		fr, err := c.roundTrip(ctx, wire.Header{Type: wire.TypeProducer, Body: body}, nil)
 		if err != nil {
 			last = err
-			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(i))
 			continue
 		}
 		if fr.Header.BrokerErr.Retryable() {
 			last = fmt.Errorf("%s", fr.Header.BrokerErr)
 			if fr.Header.BrokerErr == wire.NotOwner {
-				if url, lerr := c.Lookup(ctx, topic); lerr == nil && url != "" && url != c.cfg.ServiceURL {
-					_ = c.reconnect(ctx, url)
-				}
+				c.connDead.Store(true)
+				_ = c.reconnectAndRestore(ctx)
 			}
-			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(i))
 			continue
 		}
 		if fr.Header.BrokerErr != "" && fr.Header.BrokerErr != wire.OK {
@@ -86,12 +86,14 @@ func (c *Client) openTopicWriter(ctx context.Context, topic, name string, idempo
 		if id == 0 {
 			id = pid
 		}
-		return &topicWriter{
+		w := &topicWriter{
 			c: c, topic: topic, name: name, id: id,
 			idempotent: idempotent, pending: make(chan struct{}, c.cfg.MaxPending),
 			batching: c.cfg.batching(), maxMsgs: c.cfg.BatchMaxMessages,
 			maxBytes: c.cfg.BatchMaxBytes, linger: c.cfg.BatchLinger,
-		}, nil
+		}
+		c.rememberProducer(w)
+		return w, nil
 	}
 	return nil, last
 }
@@ -179,7 +181,7 @@ func (p *topicWriter) flushBatch(items []batchWaiter) {
 		p.batchMu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), p.c.cfg.RequestTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), p.c.cfg.RetryTimeout)
 	defer cancel()
 	select {
 	case p.pending <- struct{}{}:
@@ -213,7 +215,8 @@ func (p *topicWriter) flushBatch(items []batchWaiter) {
 
 func (p *topicWriter) batchSendRoundTrip(ctx context.Context, items []batchWaiter) ([]wire.BatchSendResult, error) {
 	var last error
-	for attempt := 0; attempt < p.c.cfg.MaxRetries; attempt++ {
+	deadline := p.c.retryDeadline()
+	for attempt := 0; p.c.retryPending(deadline); attempt++ {
 		msgs := make([]wire.BatchSendItem, len(items))
 		var payload []byte
 		for i, it := range items {
@@ -224,7 +227,7 @@ func (p *topicWriter) batchSendRoundTrip(ctx context.Context, items []batchWaite
 		fr, err := p.c.roundTrip(ctx, wire.Header{Type: wire.TypeBatchSend, Body: body}, payload)
 		if err != nil {
 			last = err
-			time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(attempt))
 			continue
 		}
 		if fr.Header.Type == wire.TypeBatchSendReceipt {
@@ -239,15 +242,10 @@ func (p *topicWriter) batchSendRoundTrip(ctx context.Context, items []batchWaite
 		if code.Retryable() {
 			last = fmt.Errorf("%s: %s", code, eb.Message)
 			if code == wire.NotOwner {
-				if url, lerr := p.c.Lookup(ctx, p.topic); lerr == nil && url != "" {
-					_ = p.c.reconnect(ctx, url)
-					np, perr := p.c.openTopicWriter(ctx, p.topic, p.name, p.idempotent)
-					if perr == nil {
-						p.id = np.id
-					}
-				}
+				p.c.connDead.Store(true)
+				_ = p.c.reconnectAndRestore(ctx)
 			}
-			time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(attempt))
 			continue
 		}
 		return nil, fmt.Errorf("batch send: %s %s", code, eb.Message)
@@ -264,12 +262,13 @@ func (p *topicWriter) sendOne(ctx context.Context, key string, payload []byte) (
 	}
 	seq := p.seq.Add(1)
 	var last error
-	for i := 0; i < p.c.cfg.MaxRetries; i++ {
+	deadline := p.c.retryDeadline()
+	for i := 0; p.c.retryPending(deadline); i++ {
 		body, _ := wire.EncodeBody(wire.SendBody{ProducerID: p.id, SequenceID: seq, PartitionKey: key})
 		fr, err := p.c.roundTrip(ctx, wire.Header{Type: wire.TypeSend, Body: body}, payload)
 		if err != nil {
 			last = err
-			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(i))
 			continue
 		}
 		if fr.Header.Type == wire.TypeSendReceipt {
@@ -280,15 +279,10 @@ func (p *topicWriter) sendOne(ctx context.Context, key string, payload []byte) (
 		if eb.Code.Retryable() || fr.Header.BrokerErr.Retryable() {
 			last = fmt.Errorf("%s: %s", eb.Code, eb.Message)
 			if eb.Code == wire.NotOwner || fr.Header.BrokerErr == wire.NotOwner {
-				if url, lerr := p.c.Lookup(ctx, p.topic); lerr == nil && url != "" {
-					_ = p.c.reconnect(ctx, url)
-					np, perr := p.c.openTopicWriter(ctx, p.topic, p.name, p.idempotent)
-					if perr == nil {
-						p.id = np.id
-					}
-				}
+				p.c.connDead.Store(true)
+				_ = p.c.reconnectAndRestore(ctx)
 			}
-			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(i))
 			continue
 		}
 		return MessageID{}, fmt.Errorf("send: %s %s", eb.Code, eb.Message)
@@ -343,7 +337,15 @@ func (p *Producer) Flush() {
 	}
 }
 
-// Close releases the producer (connection owned by Client).
+// Close sends CloseProducer for this producer and drops the local writer.
+//
+// Steps: flush linger buffer → CloseProducer on the Client session → clear writers.
+// The Client TCP stays open for other producers/consumers.
 func (p *Producer) Close() {
+	p.Flush()
+	ctx := context.Background()
+	for _, w := range p.writers {
+		_ = w.c.closeProducerWire(ctx, w.id)
+	}
 	p.writers = nil
 }

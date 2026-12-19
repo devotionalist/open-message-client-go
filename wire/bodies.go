@@ -36,9 +36,9 @@ type ProducerSuccessBody struct {
 }
 
 type SendBody struct {
-	ProducerID    uint64 `json:"producerId"`
-	SequenceID    uint64 `json:"sequenceId"`
-	PartitionKey  string `json:"partitionKey,omitempty"`
+	ProducerID   uint64 `json:"producerId"`
+	SequenceID   uint64 `json:"sequenceId"`
+	PartitionKey string `json:"partitionKey,omitempty"`
 }
 
 type SendReceiptBody struct {
@@ -107,10 +107,10 @@ type FlowBody struct {
 }
 
 type MessageBody struct {
-	ConsumerID uint64 `json:"consumerId"`
-	LedgerID   uint64 `json:"ledgerId"`
-	EntryID    uint64 `json:"entryId"`
-	Redelivery uint32 `json:"redelivery"`
+	ConsumerID uint64  `json:"consumerId"`
+	LedgerID   uint64  `json:"ledgerId"`
+	EntryID    uint64  `json:"entryId"`
+	Redelivery uint32  `json:"redelivery"`
 	BatchIndex *uint32 `json:"batchIndex,omitempty"`
 }
 
@@ -127,5 +127,13 @@ type AckBody struct {
 }
 
 type AckResponseBody struct {
+	ConsumerID uint64 `json:"consumerId"`
+}
+
+type CloseProducerBody struct {
+	ProducerID uint64 `json:"producerId"`
+}
+
+type CloseConsumerBody struct {
 	ConsumerID uint64 `json:"consumerId"`
 }

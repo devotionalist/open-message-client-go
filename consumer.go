@@ -44,24 +44,24 @@ func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (
 	cid := c.consumerIDGen.Add(1)
 	inbox := c.registerConsumer(cid)
 	var last error
-	for i := 0; i < c.cfg.MaxRetries; i++ {
+	deadline := c.retryDeadline()
+	for i := 0; c.retryPending(deadline); i++ {
 		body, _ := wire.EncodeBody(wire.SubscribeBody{
 			Topic: topic, Subscription: sub, Mode: mode, InitialPosition: "Earliest", ConsumerID: cid,
 		})
 		fr, err := c.roundTrip(ctx, wire.Header{Type: wire.TypeSubscribe, Body: body}, nil)
 		if err != nil {
 			last = err
-			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(i))
 			continue
 		}
 		if fr.Header.BrokerErr.Retryable() {
 			last = fmt.Errorf("subscribe: %s", fr.Header.BrokerErr)
 			if fr.Header.BrokerErr == wire.NotOwner {
-				if url, lerr := c.Lookup(ctx, topic); lerr == nil && url != "" && url != c.cfg.ServiceURL {
-					_ = c.reconnect(ctx, url)
-				}
+				c.connDead.Store(true)
+				_ = c.reconnectAndRestore(ctx)
 			}
-			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			time.Sleep(retryBackoff(i))
 			continue
 		}
 		if fr.Header.BrokerErr != "" && fr.Header.BrokerErr != wire.OK {
@@ -74,14 +74,18 @@ func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (
 			id = cid
 		}
 		c.rebindConsumer(cid, id)
-		return &topicReader{c: c, id: id, topic: topic, sub: sub, inbox: inbox}, nil
+		rd := &topicReader{c: c, id: id, topic: topic, sub: sub, inbox: inbox}
+		c.rememberConsumer(rd, mode)
+		return rd, nil
 	}
 	c.unregisterConsumer(cid)
 	return nil, last
 }
 
 func (co *topicReader) Flow(ctx context.Context, permits int32) error {
-	_ = ctx
+	if err := co.c.ensureSession(ctx); err != nil {
+		return err
+	}
 	body, _ := wire.EncodeBody(wire.FlowBody{ConsumerID: co.id, Permits: permits})
 	buf, err := wire.Encode(wire.Header{Type: wire.TypeFlow, RequestID: co.c.req.Add(1), Body: body}, nil)
 	if err != nil {
@@ -118,8 +122,17 @@ func (co *topicReader) AckCumulative(ctx context.Context, ledgerID uint64, entry
 		LedgerID uint64 `json:"ledgerId"`
 		EntryID  int64  `json:"entryId"`
 	}{LedgerID: ledgerID, EntryID: entryID}})
-	_, err := co.c.roundTrip(ctx, wire.Header{Type: wire.TypeAck, Body: body}, nil)
-	return err
+	var last error
+	deadline := co.c.retryDeadline()
+	for i := 0; co.c.retryPending(deadline); i++ {
+		_, err := co.c.roundTrip(ctx, wire.Header{Type: wire.TypeAck, Body: body}, nil)
+		if err == nil {
+			return nil
+		}
+		last = err
+		time.Sleep(retryBackoff(i))
+	}
+	return last
 }
 
 // Subscribe opens a consumer on a logical topic via Proxy (design/14).
@@ -192,6 +205,7 @@ func (c *Consumer) Flow(ctx context.Context, permits int32) error {
 		if p <= 0 {
 			continue
 		}
+		rd.c.noteFlow(rd.id, p)
 		if err := rd.Flow(ctx, p); err != nil {
 			return err
 		}
@@ -235,8 +249,9 @@ func (c *Consumer) Close() {
 		case <-done:
 		case <-time.After(2 * time.Second):
 		}
+		ctx := context.Background()
 		for _, rd := range c.readers {
-			rd.c.unregisterConsumer(rd.id)
+			_ = rd.c.closeConsumerWire(ctx, rd.id)
 		}
 		for _, cli := range c.clients {
 			cli.Close()

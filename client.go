@@ -25,7 +25,9 @@ type Config struct {
 	DialTimeout    time.Duration
 	RequestTimeout time.Duration
 	MaxRetries     int
-	ClientVersion  string
+	// RetryTimeout caps how long Send/Subscribe/Ack retry retryable failures (default 45s).
+	RetryTimeout  time.Duration
+	ClientVersion string
 	// DisableBatching forces single Send frames. Default false → BatchSend is on.
 	DisableBatching bool
 	// BatchLinger is the auto-flush window when batching (default 10ms).
@@ -51,6 +53,9 @@ func (c *Config) defaults() {
 	}
 	if c.MaxRetries == 0 {
 		c.MaxRetries = 8
+	}
+	if c.RetryTimeout == 0 {
+		c.RetryTimeout = 45 * time.Second
 	}
 	if c.ClientVersion == "" {
 		c.ClientVersion = "open-message-client-go/0.1"
@@ -106,6 +111,15 @@ type Client struct {
 	// inboxes maps consumerId → Message frames for that consumer on this connection.
 	inboxes map[uint64]chan wire.Frame
 	closed  chan struct{}
+	// proxyURL is the original Proxy address; reconnect always returns here.
+	proxyURL      string
+	liveMu        sync.Mutex
+	liveProducers map[uint64]*producerReg
+	liveConsumers map[uint64]*consumerReg
+	connDead      atomic.Bool
+	connGen       atomic.Uint64
+	reconnectMu   sync.Mutex
+	restoring     atomic.Bool
 }
 
 // Connect dials ServiceURL and completes Connect handshake.
@@ -121,11 +135,15 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	c := &Client{
 		cfg: cfg, conn: conn,
-		wait:    map[uint64]chan wire.Frame{},
-		inboxes: map[uint64]chan wire.Frame{},
-		closed:  make(chan struct{}),
+		wait:          map[uint64]chan wire.Frame{},
+		inboxes:       map[uint64]chan wire.Frame{},
+		closed:        make(chan struct{}),
+		proxyURL:      cfg.ServiceURL,
+		liveProducers: map[uint64]*producerReg{},
+		liveConsumers: map[uint64]*consumerReg{},
 	}
-	go c.readLoop()
+	c.connGen.Store(1)
+	go c.readLoop(1)
 	body, _ := wire.EncodeBody(wire.ConnectBody{
 		ProtocolVersion: 1,
 		ClientVersion:   cfg.ClientVersion,
@@ -152,10 +170,17 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-func (c *Client) readLoop() {
+func (c *Client) readLoop(gen uint64) {
 	for {
-		fr, err := wire.Decode(c.conn)
+		c.mu.Lock()
+		conn := c.conn
+		c.mu.Unlock()
+		fr, err := wire.Decode(conn)
 		if err != nil {
+			if c.connGen.Load() == gen {
+				c.connDead.Store(true)
+				go c.recoverLoop()
+			}
 			return
 		}
 		if fr.Header.Type == wire.TypeMessage {
@@ -177,6 +202,24 @@ func (c *Client) readLoop() {
 }
 
 func (c *Client) roundTrip(ctx context.Context, h wire.Header, payload []byte) (wire.Frame, error) {
+	if err := c.ensureSession(ctx); err != nil {
+		return wire.Frame{}, err
+	}
+	fr, err := c.roundTripOnce(ctx, h, payload)
+	if err == nil {
+		return fr, nil
+	}
+	if c.restoring.Load() {
+		return wire.Frame{}, err
+	}
+	c.connDead.Store(true)
+	if rerr := c.ensureSession(ctx); rerr != nil {
+		return wire.Frame{}, err
+	}
+	return c.roundTripOnce(ctx, h, payload)
+}
+
+func (c *Client) roundTripOnce(ctx context.Context, h wire.Header, payload []byte) (wire.Frame, error) {
 	id := c.req.Add(1)
 	h.RequestID = id
 	ch := make(chan wire.Frame, 1)
@@ -287,6 +330,8 @@ func (c *Client) Lookup(ctx context.Context, topic string) (string, error) {
 	return rb.BrokerURL, err
 }
 
+// reconnect dials addr, replaces the TCP session, and completes Connect.
+// Callers that need producer/consumer restore must use reconnectAndRestore.
 func (c *Client) reconnect(ctx context.Context, addr string) error {
 	addr = dialAddr(addr)
 	d := net.Dialer{Timeout: c.cfg.DialTimeout}
@@ -299,14 +344,60 @@ func (c *Client) reconnect(ctx context.Context, addr string) error {
 	c.conn = conn
 	c.cfg.ServiceURL = addr
 	c.mu.Unlock()
-	go c.readLoop()
+	gen := c.connGen.Add(1)
+	c.connDead.Store(false)
+	go c.readLoop(gen)
 	body, _ := wire.EncodeBody(wire.ConnectBody{
 		ProtocolVersion: 1,
 		ClientVersion:   c.cfg.ClientVersion,
 		AuthToken:       c.cfg.AuthToken,
 	})
-	_, err = c.roundTrip(ctx, wire.Header{Type: wire.TypeConnect, Body: body}, nil)
+	_, err = c.roundTripOnce(ctx, wire.Header{Type: wire.TypeConnect, Body: body}, nil)
+	if err != nil {
+		c.connDead.Store(true)
+	}
 	return err
+}
+
+func retryBackoff(attempt int) time.Duration {
+	d := time.Duration(attempt+1) * 100 * time.Millisecond
+	if d > 2*time.Second {
+		return 2 * time.Second
+	}
+	return d
+}
+
+func (c *Client) retryDeadline() time.Time {
+	return time.Now().Add(c.cfg.RetryTimeout)
+}
+
+func (c *Client) retryPending(deadline time.Time) bool {
+	return time.Now().Before(deadline)
+}
+
+// recoverLoop restores the Proxy session after the read loop marks it dead.
+//
+// Steps:
+// 1. Exit when the Client is closed or the session is live again.
+// 2. Call reconnectAndRestore; on failure sleep with backoff and retry until restore succeeds.
+//
+// Background restore continues for the Client lifetime so a consume-only Receive can resume after a rolling restart. User-facing Send/Subscribe/Ack still bound retries with RetryTimeout.
+func (c *Client) recoverLoop() {
+	ctx := context.Background()
+	for attempt := 0; ; attempt++ {
+		select {
+		case <-c.closed:
+			return
+		default:
+		}
+		if !c.connDead.Load() {
+			return
+		}
+		if err := c.reconnectAndRestore(ctx); err == nil {
+			return
+		}
+		time.Sleep(retryBackoff(attempt))
+	}
 }
 
 // Message is a delivered payload with MessageID (ledgerId, entryId[, batchIndex]).

@@ -59,6 +59,10 @@ func (fb *fakeBroker) serve(t *testing.T) {
 			if fr.Header.Type == wire.TypeAck {
 				writeReply(conn, wire.TypeAckResponse, fr.Header.RequestID, nil)
 			}
+		case wire.TypeCloseConsumer:
+			writeReply(conn, wire.TypeCloseConsumerSuccess, fr.Header.RequestID, nil)
+		case wire.TypeCloseProducer:
+			writeReply(conn, wire.TypeCloseProducerSuccess, fr.Header.RequestID, nil)
 		}
 	}
 }
