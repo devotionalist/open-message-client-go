@@ -15,11 +15,8 @@ import (
 // Config for the application-facing SDK.
 type Config struct {
 	// ServiceURL must be the Proxy absolute address (om://host:port or bare host:port).
-	// User apps must not dial Broker data-plane ports.
-	ServiceURL string
-	// AdminURL is Admin HTTP base for topic metadata (prefer Console/Proxy BFF when available).
-	// When empty, helpers derive http://{ServiceURL host}:8080.
-	AdminURL       string
+	// User apps must not dial Broker data-plane ports and do not set an Admin URL.
+	ServiceURL     string
 	AuthToken      string
 	MaxPending     int
 	DialTimeout    time.Duration

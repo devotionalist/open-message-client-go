@@ -2,7 +2,6 @@ package om
 
 import (
 	"hash/fnv"
-	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -94,9 +93,4 @@ func fnv1a32(data []byte) uint32 {
 	h := fnv.New32a()
 	_, _ = h.Write(data)
 	return h.Sum32()
-}
-
-// partitionTopic builds the physical name for shard i of a logical topic.
-func partitionTopic(logical string, i int) string {
-	return logical + "-partition-" + strconv.Itoa(i)
 }

@@ -43,12 +43,6 @@ func TestSinglePartitionUnkeyedFixed(t *testing.T) {
 	}
 }
 
-func TestPartitionTopic(t *testing.T) {
-	if got := partitionTopic("public/default/t", 3); got != "public/default/t-partition-3" {
-		t.Fatalf("got %q", got)
-	}
-}
-
 func TestFnvStable(t *testing.T) {
 	// Cross-check with om_metadata fnv1a32("hello") = 0x4f9dcad3? compute once.
 	h := fnv1a32([]byte("hello"))

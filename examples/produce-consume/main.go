@@ -17,7 +17,6 @@ func main() {
 
 	c, err := om.Connect(ctx, om.Config{
 		ServiceURL: url,
-		AdminURL:   env("OM_ADMIN_URL", "http://127.0.0.1:8080"),
 		AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
 	})
 	if err != nil {

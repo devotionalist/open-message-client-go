@@ -18,7 +18,6 @@ go get github.com/devotionalist/open-message-client-go@latest
 | File | Role |
 |---|---|
 | `client.go` | Config, Connect, Lookup, Message |
-| `admin.go` | Topic metadata + physical name mapping |
 | `producer.go` | `CreateProducer` / `Send` / `SendWithKey` |
 | `consumer.go` | `Subscribe` / `Flow` / `Receive` / `Ack` |
 | `router.go` | Key / round-robin routing |
@@ -33,7 +32,6 @@ import om "github.com/devotionalist/open-message-client-go"
 
 c, err := om.Connect(ctx, om.Config{
   ServiceURL: "om://proxy.example:6650", // required: Proxy only (never Broker data plane)
-  AdminURL:   "http://admin.example:8080", // topic metadata (or derived :8080)
   AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
   // Batching ON by default. Opt out: DisableBatching: true,
 })
@@ -50,7 +48,7 @@ _ = co.AckCumulative(ctx, msg)
 
 ## API (v0.1)
 
-`Connect` · `Lookup` · `CreateProducer` / `Send` / `SendWithKey` / `Flush` · `Subscribe` / `Flow` / `Receive` / `AckCumulative` · `GetNumPartitions`
+`Connect` · `Lookup` · `CreateProducer` / `Send` / `SendWithKey` / `Flush` · `Subscribe` / `Flow` / `Receive` / `AckCumulative`
 
 Delivery semantics: at-least-once; idempotent produce only within documented stages. **Do not claim exactly-once.**
 
