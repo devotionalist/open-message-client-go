@@ -12,8 +12,9 @@ type producerReg struct {
 	id         uint64
 	topic      string
 	name       string
-	idempotent bool
-	w          *topicWriter
+	idempotent      bool
+	requireExisting bool
+	w               *topicWriter
 }
 
 // consumerReg is one live consumer on this Client, restored after reconnect.
@@ -29,7 +30,7 @@ type consumerReg struct {
 func (c *Client) rememberProducer(w *topicWriter) {
 	c.liveMu.Lock()
 	c.liveProducers[w.id] = &producerReg{
-		id: w.id, topic: w.topic, name: w.name, idempotent: w.idempotent, w: w,
+		id: w.id, topic: w.topic, name: w.name, idempotent: w.idempotent, requireExisting: w.requireExisting, w: w,
 	}
 	c.liveMu.Unlock()
 }
@@ -119,6 +120,7 @@ func (c *Client) restoreSession(ctx context.Context) error {
 	for _, p := range producers {
 		body, _ := wire.EncodeBody(wire.ProducerBody{
 			Topic: p.topic, ProducerName: p.name, ProducerID: p.id, EnableIdempotency: p.idempotent,
+			RequireExisting: p.requireExisting,
 		})
 		fr, err := c.roundTripOnce(ctx, wire.Header{Type: wire.TypeProducer, Body: body}, nil)
 		if err != nil {

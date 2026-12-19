@@ -15,33 +15,40 @@ const (
 
 var ErrInvalidFrame = errors.New("wire: invalid frame")
 
+// DLQ origin property keys written when the SDK copies a message onto a DLQ topic.
+const (
+	OriginTopic     = "om.originTopic"
+	OriginMessageID = "om.originMessageId"
+)
+
 type Type string
 
 const (
-	TypeConnect              Type = "Connect"
-	TypeConnected            Type = "Connected"
-	TypePing                 Type = "Ping"
-	TypePong                 Type = "Pong"
-	TypeLookup               Type = "Lookup"
-	TypeLookupResponse       Type = "LookupResponse"
-	TypeProducer             Type = "Producer"
-	TypeProducerSuccess      Type = "ProducerSuccess"
-	TypeSend                 Type = "Send"
-	TypeSendReceipt          Type = "SendReceipt"
-	TypeSendError            Type = "SendError"
-	TypeBatchSend            Type = "BatchSend"
-	TypeBatchSendReceipt     Type = "BatchSendReceipt"
-	TypeBatchSendError       Type = "BatchSendError"
-	TypeSubscribe            Type = "Subscribe"
-	TypeSubscribeSuccess     Type = "SubscribeSuccess"
-	TypeFlow                 Type = "Flow"
-	TypeMessage              Type = "Message"
-	TypeAck                  Type = "Ack"
-	TypeAckResponse          Type = "AckResponse"
-	TypeCloseProducer        Type = "CloseProducer"
-	TypeCloseConsumer        Type = "CloseConsumer"
-	TypeCloseProducerSuccess Type = "CloseProducerSuccess"
-	TypeCloseConsumerSuccess Type = "CloseConsumerSuccess"
+	TypeConnect          Type = "Connect"
+	TypeConnected        Type = "Connected"
+	TypePing             Type = "Ping"
+	TypePong             Type = "Pong"
+	TypeLookup           Type = "Lookup"
+	TypeLookupResponse   Type = "LookupResponse"
+	TypeProducer         Type = "Producer"
+	TypeProducerSuccess  Type = "ProducerSuccess"
+	TypeSend             Type = "Send"
+	TypeSendReceipt      Type = "SendReceipt"
+	TypeSendError        Type = "SendError"
+	TypeBatchSend        Type = "BatchSend"
+	TypeBatchSendReceipt Type = "BatchSendReceipt"
+	TypeBatchSendError   Type = "BatchSendError"
+	TypeSubscribe        Type = "Subscribe"
+	TypeSubscribeSuccess Type = "SubscribeSuccess"
+	TypeFlow             Type = "Flow"
+	TypeMessage          Type = "Message"
+	TypeAck              Type = "Ack"
+	TypeAckResponse      Type = "AckResponse"
+	TypeNack             Type = "Nack"
+	TypeCloseProducer         Type = "CloseProducer"
+	TypeCloseConsumer         Type = "CloseConsumer"
+	TypeCloseProducerSuccess  Type = "CloseProducerSuccess"
+	TypeCloseConsumerSuccess  Type = "CloseConsumerSuccess"
 )
 
 type ErrorCode string

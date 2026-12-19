@@ -28,6 +28,7 @@ type ProducerBody struct {
 	ProducerID        uint64 `json:"producerId"`
 	EnableIdempotency bool   `json:"enableIdempotency"`
 	InitialSequenceID uint64 `json:"initialSequenceId,omitempty"`
+	RequireExisting   bool   `json:"requireExisting,omitempty"`
 }
 
 type ProducerSuccessBody struct {
@@ -36,9 +37,11 @@ type ProducerSuccessBody struct {
 }
 
 type SendBody struct {
-	ProducerID   uint64 `json:"producerId"`
-	SequenceID   uint64 `json:"sequenceId"`
-	PartitionKey string `json:"partitionKey,omitempty"`
+	ProducerID   uint64            `json:"producerId"`
+	SequenceID   uint64            `json:"sequenceId"`
+	PartitionKey string            `json:"partitionKey,omitempty"`
+	OrderingKey  string            `json:"orderingKey,omitempty"`
+	Properties   map[string]string `json:"properties,omitempty"`
 }
 
 type SendReceiptBody struct {
@@ -57,14 +60,19 @@ type SendErrorBody struct {
 
 // BatchSendItem is one message descriptor inside BatchSend.messages[].
 type BatchSendItem struct {
-	SequenceID uint64 `json:"sequenceId"`
-	PayloadLen uint32 `json:"payloadLen"`
+	SequenceID   uint64            `json:"sequenceId"`
+	PayloadLen   uint32            `json:"payloadLen"`
+	PartitionKey string            `json:"partitionKey,omitempty"`
+	OrderingKey  string            `json:"orderingKey,omitempty"`
+	Properties   map[string]string `json:"properties,omitempty"`
 }
 
 // BatchSendBody is the BatchSend header body (payload = concatenated message bodies).
 type BatchSendBody struct {
-	ProducerID uint64          `json:"producerId"`
-	Messages   []BatchSendItem `json:"messages"`
+	ProducerID         uint64          `json:"producerId"`
+	PartitionKey       string          `json:"partitionKey,omitempty"`
+	Messages           []BatchSendItem `json:"messages,omitempty"`
+	MessagesInPayload  bool            `json:"messagesInPayload,omitempty"`
 }
 
 // BatchSendResult is one entry in BatchSendReceipt / BatchSendError results[].
@@ -95,6 +103,7 @@ type SubscribeBody struct {
 	InitialPosition string `json:"initialPosition"`
 	ConsumerID      uint64 `json:"consumerId"`
 	ConsumerName    string `json:"consumerName,omitempty"`
+	RequireExisting bool   `json:"requireExisting,omitempty"`
 }
 
 type SubscribeSuccessBody struct {
@@ -107,11 +116,14 @@ type FlowBody struct {
 }
 
 type MessageBody struct {
-	ConsumerID uint64  `json:"consumerId"`
-	LedgerID   uint64  `json:"ledgerId"`
-	EntryID    uint64  `json:"entryId"`
-	Redelivery uint32  `json:"redelivery"`
-	BatchIndex *uint32 `json:"batchIndex,omitempty"`
+	ConsumerID   uint64            `json:"consumerId"`
+	LedgerID     uint64            `json:"ledgerId"`
+	EntryID      uint64            `json:"entryId"`
+	Redelivery   uint32            `json:"redelivery"`
+	BatchIndex   *uint32           `json:"batchIndex,omitempty"`
+	PartitionKey string            `json:"partitionKey,omitempty"`
+	OrderingKey  string            `json:"orderingKey,omitempty"`
+	Properties   map[string]string `json:"properties,omitempty"`
 }
 
 type AckBody struct {
@@ -128,6 +140,14 @@ type AckBody struct {
 
 type AckResponseBody struct {
 	ConsumerID uint64 `json:"consumerId"`
+}
+
+// NackBody negative-acks one MessageID so the Broker redelivers it.
+type NackBody struct {
+	ConsumerID uint64 `json:"consumerId"`
+	LedgerID   uint64 `json:"ledgerId"`
+	EntryID    uint64 `json:"entryId"`
+	Redelivery uint32 `json:"redelivery,omitempty"`
 }
 
 type CloseProducerBody struct {

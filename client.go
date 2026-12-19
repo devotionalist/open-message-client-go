@@ -397,6 +397,14 @@ func (c *Client) recoverLoop() {
 	}
 }
 
+// MessageHeader is the durable header carried with a business message (design 21 §4.2.1).
+// Frame requestId is hop-local and is not part of this header.
+type MessageHeader struct {
+	PartitionKey string
+	OrderingKey  string
+	Properties   map[string]string
+}
+
 // Message is a delivered payload with MessageID (ledgerId, entryId[, batchIndex]).
 type Message struct {
 	LedgerID   uint64
@@ -404,8 +412,31 @@ type Message struct {
 	BatchIndex uint32
 	HasBatch   bool
 	Payload    []byte
+	// Header is the persisted message header (empty when the producer sent none).
+	Header MessageHeader
 	// Topic is the physical topic that delivered this message.
 	Topic string
 	// Partition is the shard index within the logical topic (0 when single-shard).
 	Partition int
+	// Redelivery is the Broker count after Nack / ackTimeout (0 on first delivery).
+	Redelivery uint32
+}
+
+// DeadLetterPolicy enables client-side DLQ (off when nil / unused).
+//
+// Topic and Subscription are required. Topic must already exist; the SDK Subscribes
+// it first so a durable cursor remains, then writes overflow there.
+type DeadLetterPolicy struct {
+	Topic             string
+	Subscription      string
+	MaxRedeliverCount uint32
+}
+
+const defaultMaxRedeliverCount uint32 = 16
+
+func (p *DeadLetterPolicy) maxRedeliver() uint32 {
+	if p == nil || p.MaxRedeliverCount == 0 {
+		return defaultMaxRedeliverCount
+	}
+	return p.MaxRedeliverCount
 }

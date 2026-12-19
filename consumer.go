@@ -14,6 +14,9 @@ import (
 type Consumer struct {
 	logical   string
 	sub       string
+	mode      string
+	dlq       *DeadLetterPolicy
+	dlqProd   *Producer
 	clients   []*Client
 	readers   []*topicReader
 	inbox     chan inboxMsg
@@ -38,6 +41,10 @@ type topicReader struct {
 }
 
 func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (*topicReader, error) {
+	return c.openTopicReaderExisting(ctx, topic, sub, mode, false)
+}
+
+func (c *Client) openTopicReaderExisting(ctx context.Context, topic, sub, mode string, requireExisting bool) (*topicReader, error) {
 	if mode == "" {
 		mode = "Exclusive"
 	}
@@ -48,6 +55,7 @@ func (c *Client) openTopicReader(ctx context.Context, topic, sub, mode string) (
 	for i := 0; c.retryPending(deadline); i++ {
 		body, _ := wire.EncodeBody(wire.SubscribeBody{
 			Topic: topic, Subscription: sub, Mode: mode, InitialPosition: "Earliest", ConsumerID: cid,
+			RequireExisting: requireExisting,
 		})
 		fr, err := c.roundTrip(ctx, wire.Header{Type: wire.TypeSubscribe, Body: body}, nil)
 		if err != nil {
@@ -108,7 +116,17 @@ func (co *topicReader) Receive(ctx context.Context) (Message, error) {
 		return Message{}, fmt.Errorf("client closed")
 	case fr := <-co.inbox:
 		mb, _ := wire.DecodeBody[wire.MessageBody](fr.Header)
-		msg := Message{LedgerID: mb.LedgerID, EntryID: mb.EntryID, Payload: fr.Payload}
+		msg := Message{
+			LedgerID:   mb.LedgerID,
+			EntryID:    mb.EntryID,
+			Payload:    fr.Payload,
+			Redelivery: mb.Redelivery,
+			Header: MessageHeader{
+				PartitionKey: mb.PartitionKey,
+				OrderingKey:  mb.OrderingKey,
+				Properties:   mb.Properties,
+			},
+		}
 		if mb.BatchIndex != nil {
 			msg.BatchIndex = *mb.BatchIndex
 			msg.HasBatch = true
@@ -135,14 +153,85 @@ func (co *topicReader) AckCumulative(ctx context.Context, ledgerID uint64, entry
 	return last
 }
 
-// Subscribe opens a consumer on a logical topic via Proxy (design/14).
+func (co *topicReader) AckIndividual(ctx context.Context, ledgerID uint64, entryID int64) error {
+	body, _ := wire.EncodeBody(wire.AckBody{ConsumerID: co.id, Individual: []struct {
+		LedgerID uint64 `json:"ledgerId"`
+		EntryID  int64  `json:"entryId"`
+	}{{LedgerID: ledgerID, EntryID: entryID}}})
+	var last error
+	deadline := co.c.retryDeadline()
+	for i := 0; co.c.retryPending(deadline); i++ {
+		_, err := co.c.roundTrip(ctx, wire.Header{Type: wire.TypeAck, Body: body}, nil)
+		if err == nil {
+			return nil
+		}
+		last = err
+		time.Sleep(retryBackoff(i))
+	}
+	return last
+}
+
+func (co *topicReader) Nack(ctx context.Context, ledgerID uint64, entryID uint64, redelivery uint32) error {
+	body, _ := wire.EncodeBody(wire.NackBody{
+		ConsumerID: co.id, LedgerID: ledgerID, EntryID: entryID, Redelivery: redelivery,
+	})
+	buf, err := wire.Encode(wire.Header{Type: wire.TypeNack, RequestID: co.c.req.Add(1), Body: body}, nil)
+	if err != nil {
+		return err
+	}
+	co.c.mu.Lock()
+	_, err = co.c.conn.Write(buf)
+	co.c.mu.Unlock()
+	return err
+}
+
+// Subscribe opens a consumer on a logical topic via Proxy (design/14). DLQ stays off.
 //
 // Steps: open one wire Subscribe on the logical name; Proxy fans out, merges Message,
 // splits Flow, and routes Ack.
 func (c *Client) Subscribe(ctx context.Context, topic, sub, mode string) (*Consumer, error) {
+	return c.subscribeOpts(ctx, topic, sub, mode, nil)
+}
+
+// SubscribeWithDeadLetter enables client-side DLQ (design 18 §5.1).
+//
+// Steps:
+// 1. Require policy.Topic and policy.Subscription.
+// 2. Subscribe the DLQ topic with requireExisting (fail TopicNotFound if missing), then Close
+//    that pin consumer so Exclusive later consume is not busy; the durable cursor remains.
+// 3. Open a DLQ Producer with requireExisting.
+// 4. Subscribe the original topic. Receive writes overflow to DLQ then Acks the original.
+func (c *Client) SubscribeWithDeadLetter(ctx context.Context, topic, sub, mode string, policy *DeadLetterPolicy) (*Consumer, error) {
+	if policy == nil || policy.Topic == "" || policy.Subscription == "" {
+		return nil, fmt.Errorf("dlq requires topic and subscription")
+	}
+	pin, err := c.openTopicReaderExisting(ctx, policy.Topic, policy.Subscription, "Exclusive", true)
+	if err != nil {
+		return nil, err
+	}
+	_ = c.closeConsumerWire(ctx, pin.id)
+	w, err := c.openTopicWriterExisting(ctx, policy.Topic, "dlq-"+policy.Subscription, false, true)
+	if err != nil {
+		return nil, err
+	}
+	co, err := c.subscribeOpts(ctx, topic, sub, mode, policy)
+	if err != nil {
+		_ = w.c.closeProducerWire(ctx, w.id)
+		return nil, err
+	}
+	co.dlqProd = &Producer{logical: policy.Topic, writers: []*topicWriter{w}}
+	return co, nil
+}
+
+func (c *Client) subscribeOpts(ctx context.Context, topic, sub, mode string, policy *DeadLetterPolicy) (*Consumer, error) {
+	if mode == "" {
+		mode = "Exclusive"
+	}
 	co := &Consumer{
 		logical: topic,
 		sub:     sub,
+		mode:    mode,
+		dlq:     policy,
 		inbox:   make(chan inboxMsg, 64),
 		closed:  make(chan struct{}),
 	}
@@ -214,15 +303,67 @@ func (c *Consumer) Flow(ctx context.Context, permits int32) error {
 }
 
 // Receive returns the next message from any shard (merged).
+//
+// When DLQ is enabled and msg.Redelivery > maxRedeliverCount, the original header and
+// payload are written to the DLQ topic, the original is Acked, and the next message is returned.
+// DLQ send failure Nacks the original and returns the error (does not Ack).
 func (c *Consumer) Receive(ctx context.Context) (Message, error) {
-	select {
-	case <-ctx.Done():
-		return Message{}, ctx.Err()
-	case <-c.closed:
-		return Message{}, fmt.Errorf("consumer closed")
-	case m := <-c.inbox:
-		return m.msg, m.err
+	for {
+		select {
+		case <-ctx.Done():
+			return Message{}, ctx.Err()
+		case <-c.closed:
+			return Message{}, fmt.Errorf("consumer closed")
+		case m := <-c.inbox:
+			if m.err != nil {
+				return Message{}, m.err
+			}
+			if c.dlq != nil && m.msg.Redelivery > c.dlq.maxRedeliver() {
+				if err := c.publishDeadLetter(ctx, m.msg); err != nil {
+					_ = c.Nack(ctx, m.msg)
+					return Message{}, err
+				}
+				if err := c.ackAfterDeadLetter(ctx, m.msg); err != nil {
+					return Message{}, err
+				}
+				continue
+			}
+			return m.msg, nil
+		}
 	}
+}
+
+func (c *Consumer) publishDeadLetter(ctx context.Context, msg Message) error {
+	if c.dlqProd == nil {
+		return fmt.Errorf("dlq producer missing")
+	}
+	hdr := msg.Header
+	if hdr.Properties == nil {
+		hdr.Properties = map[string]string{}
+	} else {
+		cp := make(map[string]string, len(hdr.Properties)+2)
+		for k, v := range hdr.Properties {
+			cp[k] = v
+		}
+		hdr.Properties = cp
+	}
+	if len(hdr.Properties) < 64 {
+		hdr.Properties[wire.OriginTopic] = msg.Topic
+		if msg.HasBatch {
+			hdr.Properties[wire.OriginMessageID] = fmt.Sprintf("%d:%d:%d", msg.LedgerID, msg.EntryID, msg.BatchIndex)
+		} else {
+			hdr.Properties[wire.OriginMessageID] = fmt.Sprintf("%d:%d", msg.LedgerID, msg.EntryID)
+		}
+	}
+	_, err := c.dlqProd.SendWithHeader(ctx, hdr, msg.Payload)
+	return err
+}
+
+func (c *Consumer) ackAfterDeadLetter(ctx context.Context, msg Message) error {
+	if c.mode == "Shared" || c.mode == "Key_Shared" {
+		return c.AckIndividual(ctx, msg)
+	}
+	return c.AckCumulative(ctx, msg)
 }
 
 // AckCumulative acks on the shard that delivered msg (uses msg.Partition).
@@ -231,6 +372,22 @@ func (c *Consumer) AckCumulative(ctx context.Context, msg Message) error {
 		return fmt.Errorf("message shard %d out of range", msg.Partition)
 	}
 	return c.readers[msg.Partition].AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
+}
+
+// AckIndividual acks one MessageID (required for Shared / Key_Shared).
+func (c *Consumer) AckIndividual(ctx context.Context, msg Message) error {
+	if msg.Partition < 0 || msg.Partition >= len(c.readers) {
+		return fmt.Errorf("message shard %d out of range", msg.Partition)
+	}
+	return c.readers[msg.Partition].AckIndividual(ctx, msg.LedgerID, int64(msg.EntryID))
+}
+
+// Nack asks the Broker to redeliver msg.
+func (c *Consumer) Nack(ctx context.Context, msg Message) error {
+	if msg.Partition < 0 || msg.Partition >= len(c.readers) {
+		return fmt.Errorf("message shard %d out of range", msg.Partition)
+	}
+	return c.readers[msg.Partition].Nack(ctx, msg.LedgerID, msg.EntryID, msg.Redelivery)
 }
 
 // Close stops pumps and closes shard sessions.
@@ -252,6 +409,9 @@ func (c *Consumer) Close() {
 		ctx := context.Background()
 		for _, rd := range c.readers {
 			_ = rd.c.closeConsumerWire(ctx, rd.id)
+		}
+		if c.dlqProd != nil {
+			c.dlqProd.Close()
 		}
 		for _, cli := range c.clients {
 			cli.Close()

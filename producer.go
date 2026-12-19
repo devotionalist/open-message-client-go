@@ -25,6 +25,7 @@ type Producer struct {
 
 type batchWaiter struct {
 	seq     uint64
+	header  MessageHeader
 	payload []byte
 	res     chan batchOutcome
 }
@@ -40,8 +41,9 @@ type topicWriter struct {
 	topic      string
 	name       string
 	id         uint64
-	idempotent bool
-	seq        atomic.Uint64
+	idempotent      bool
+	requireExisting bool
+	seq             atomic.Uint64
 	pending    chan struct{}
 	batching   bool
 	maxMsgs    int
@@ -56,12 +58,17 @@ type topicWriter struct {
 }
 
 func (c *Client) openTopicWriter(ctx context.Context, topic, name string, idempotent bool) (*topicWriter, error) {
+	return c.openTopicWriterExisting(ctx, topic, name, idempotent, false)
+}
+
+func (c *Client) openTopicWriterExisting(ctx context.Context, topic, name string, idempotent, requireExisting bool) (*topicWriter, error) {
 	pid := c.producerIDGen.Add(1)
 	var last error
 	deadline := c.retryDeadline()
 	for i := 0; c.retryPending(deadline); i++ {
 		body, _ := wire.EncodeBody(wire.ProducerBody{
 			Topic: topic, ProducerName: name, ProducerID: pid, EnableIdempotency: idempotent,
+			RequireExisting: requireExisting,
 		})
 		fr, err := c.roundTrip(ctx, wire.Header{Type: wire.TypeProducer, Body: body}, nil)
 		if err != nil {
@@ -88,7 +95,8 @@ func (c *Client) openTopicWriter(ctx context.Context, topic, name string, idempo
 		}
 		w := &topicWriter{
 			c: c, topic: topic, name: name, id: id,
-			idempotent: idempotent, pending: make(chan struct{}, c.cfg.MaxPending),
+			idempotent: idempotent, requireExisting: requireExisting,
+			pending: make(chan struct{}, c.cfg.MaxPending),
 			batching: c.cfg.batching(), maxMsgs: c.cfg.BatchMaxMessages,
 			maxBytes: c.cfg.BatchMaxBytes, linger: c.cfg.BatchLinger,
 		}
@@ -105,13 +113,21 @@ func (p *topicWriter) Send(ctx context.Context, payload []byte) (MessageID, erro
 
 // SendKeyed publishes with optional partitionKey (Proxy routes; keyed skips local batching).
 func (p *topicWriter) SendKeyed(ctx context.Context, key string, payload []byte) (MessageID, error) {
-	if key != "" || !p.batching {
-		return p.sendOne(ctx, key, payload)
+	return p.SendHeader(ctx, MessageHeader{PartitionKey: key}, payload)
+}
+
+// SendHeader publishes payload with a durable message header.
+//
+// Steps: keyed messages (non-empty partitionKey) or batching-off use a single Send;
+// otherwise the message joins the linger BatchSend buffer with its per-message header.
+func (p *topicWriter) SendHeader(ctx context.Context, hdr MessageHeader, payload []byte) (MessageID, error) {
+	if hdr.PartitionKey != "" || !p.batching {
+		return p.sendOne(ctx, hdr, payload)
 	}
 	res := make(chan batchOutcome, 1)
 	seq := p.seq.Add(1)
 	p.batchMu.Lock()
-	p.batchBuf = append(p.batchBuf, batchWaiter{seq: seq, payload: append([]byte(nil), payload...), res: res})
+	p.batchBuf = append(p.batchBuf, batchWaiter{seq: seq, header: hdr, payload: append([]byte(nil), payload...), res: res})
 	p.batchBytes += len(payload)
 	full := len(p.batchBuf) >= p.maxMsgs ||
 		(p.maxBytes > 0 && p.batchBytes >= p.maxBytes)
@@ -218,13 +234,22 @@ func (p *topicWriter) batchSendRoundTrip(ctx context.Context, items []batchWaite
 	deadline := p.c.retryDeadline()
 	for attempt := 0; p.c.retryPending(deadline); attempt++ {
 		msgs := make([]wire.BatchSendItem, len(items))
-		var payload []byte
+		bodies := make([][]byte, len(items))
 		for i, it := range items {
-			msgs[i] = wire.BatchSendItem{SequenceID: it.seq, PayloadLen: uint32(len(it.payload))}
-			payload = append(payload, it.payload...)
+			msgs[i] = wire.BatchSendItem{
+				SequenceID:   it.seq,
+				PayloadLen:   uint32(len(it.payload)),
+				PartitionKey: it.header.PartitionKey,
+				OrderingKey:  it.header.OrderingKey,
+				Properties:   it.header.Properties,
+			}
+			bodies[i] = it.payload
 		}
-		body, _ := wire.EncodeBody(wire.BatchSendBody{ProducerID: p.id, Messages: msgs})
-		fr, err := p.c.roundTrip(ctx, wire.Header{Type: wire.TypeBatchSend, Body: body}, payload)
+		h, payload, err := wire.BatchSendFrame(p.id, msgs, bodies)
+		if err != nil {
+			return nil, err
+		}
+		fr, err := p.c.roundTrip(ctx, h, payload)
 		if err != nil {
 			last = err
 			time.Sleep(retryBackoff(attempt))
@@ -253,7 +278,7 @@ func (p *topicWriter) batchSendRoundTrip(ctx context.Context, items []batchWaite
 	return nil, last
 }
 
-func (p *topicWriter) sendOne(ctx context.Context, key string, payload []byte) (MessageID, error) {
+func (p *topicWriter) sendOne(ctx context.Context, hdr MessageHeader, payload []byte) (MessageID, error) {
 	select {
 	case p.pending <- struct{}{}:
 		defer func() { <-p.pending }()
@@ -264,7 +289,13 @@ func (p *topicWriter) sendOne(ctx context.Context, key string, payload []byte) (
 	var last error
 	deadline := p.c.retryDeadline()
 	for i := 0; p.c.retryPending(deadline); i++ {
-		body, _ := wire.EncodeBody(wire.SendBody{ProducerID: p.id, SequenceID: seq, PartitionKey: key})
+		body, _ := wire.EncodeBody(wire.SendBody{
+			ProducerID:   p.id,
+			SequenceID:   seq,
+			PartitionKey: hdr.PartitionKey,
+			OrderingKey:  hdr.OrderingKey,
+			Properties:   hdr.Properties,
+		})
 		fr, err := p.c.roundTrip(ctx, wire.Header{Type: wire.TypeSend, Body: body}, payload)
 		if err != nil {
 			last = err
@@ -324,10 +355,16 @@ func (p *Producer) Send(ctx context.Context, payload []byte) (MessageID, error) 
 
 // SendWithKey sets partitionKey on the wire; Proxy hashes to a physical partition.
 func (p *Producer) SendWithKey(ctx context.Context, key string, payload []byte) (MessageID, error) {
+	return p.SendWithHeader(ctx, MessageHeader{PartitionKey: key}, payload)
+}
+
+// SendWithHeader publishes payload with partitionKey / orderingKey / properties.
+// The header is persisted and returned on consume / redelivery / DLQ.
+func (p *Producer) SendWithHeader(ctx context.Context, hdr MessageHeader, payload []byte) (MessageID, error) {
 	if len(p.writers) == 0 {
 		return MessageID{}, fmt.Errorf("producer closed")
 	}
-	return p.writers[0].SendKeyed(ctx, key, payload)
+	return p.writers[0].SendHeader(ctx, hdr, payload)
 }
 
 // Flush drains linger buffers.
