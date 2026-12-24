@@ -1,5 +1,7 @@
 # open-message-client-go
 
+[![ci](https://github.com/devotionalist/open-message-client-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/devotionalist/open-message-client-go/actions/workflows/ci.yml?query=branch%3Amain)
+
 open-message official **Go** client (OM binary framing over TCP).
 
 Sibling SDK: [rust](https://github.com/devotionalist/open-message-client-rust).
