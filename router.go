@@ -32,7 +32,8 @@ type RoundRobinRouter struct {
 }
 
 // NewRoundRobinRouter builds a Pulsar-style round-robin router.
-// partitionSwitchMs is the sticky window when batching (default 10ms if <=0 and batching).
+// partitionSwitchMs is the sticky window when batching.
+// Default sticky window is 10ms (same as default produce linger).
 func NewRoundRobinRouter(batching bool, partitionSwitchMs int64, startIdx int) *RoundRobinRouter {
 	if batching && partitionSwitchMs <= 0 {
 		partitionSwitchMs = 10

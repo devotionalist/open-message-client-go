@@ -69,10 +69,10 @@ type BatchSendItem struct {
 
 // BatchSendBody is the BatchSend header body (payload = concatenated message bodies).
 type BatchSendBody struct {
-	ProducerID         uint64          `json:"producerId"`
-	PartitionKey       string          `json:"partitionKey,omitempty"`
-	Messages           []BatchSendItem `json:"messages,omitempty"`
-	MessagesInPayload  bool            `json:"messagesInPayload,omitempty"`
+	ProducerID        uint64          `json:"producerId"`
+	PartitionKey      string          `json:"partitionKey,omitempty"`
+	Messages          []BatchSendItem `json:"messages,omitempty"`
+	MessagesInPayload bool            `json:"messagesInPayload,omitempty"`
 }
 
 // BatchSendResult is one entry in BatchSendReceipt / BatchSendError results[].
@@ -121,9 +121,18 @@ type MessageBody struct {
 	EntryID      uint64            `json:"entryId"`
 	Redelivery   uint32            `json:"redelivery"`
 	BatchIndex   *uint32           `json:"batchIndex,omitempty"`
+	NumMessages  uint32            `json:"numMessages,omitempty"`
+	AckSet       []uint32          `json:"ackSet,omitempty"`
 	PartitionKey string            `json:"partitionKey,omitempty"`
 	OrderingKey  string            `json:"orderingKey,omitempty"`
 	Properties   map[string]string `json:"properties,omitempty"`
+}
+
+// AckIndividual is one Shared / Key_Shared individual position.
+type AckIndividual struct {
+	LedgerID   uint64  `json:"ledgerId"`
+	EntryID    int64   `json:"entryId"`
+	BatchIndex *uint32 `json:"batchIndex,omitempty"`
 }
 
 type AckBody struct {
@@ -132,10 +141,7 @@ type AckBody struct {
 		LedgerID uint64 `json:"ledgerId"`
 		EntryID  int64  `json:"entryId"`
 	} `json:"cumulative,omitempty"`
-	Individual []struct {
-		LedgerID uint64 `json:"ledgerId"`
-		EntryID  int64  `json:"entryId"`
-	} `json:"individual,omitempty"`
+	Individual []AckIndividual `json:"individual,omitempty"`
 }
 
 type AckResponseBody struct {
@@ -144,10 +150,11 @@ type AckResponseBody struct {
 
 // NackBody negative-acks one MessageID so the Broker redelivers it.
 type NackBody struct {
-	ConsumerID uint64 `json:"consumerId"`
-	LedgerID   uint64 `json:"ledgerId"`
-	EntryID    uint64 `json:"entryId"`
-	Redelivery uint32 `json:"redelivery,omitempty"`
+	ConsumerID uint64  `json:"consumerId"`
+	LedgerID   uint64  `json:"ledgerId"`
+	EntryID    uint64  `json:"entryId"`
+	BatchIndex *uint32 `json:"batchIndex,omitempty"`
+	Redelivery uint32  `json:"redelivery,omitempty"`
 }
 
 type CloseProducerBody struct {

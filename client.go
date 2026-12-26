@@ -29,14 +29,16 @@ type Config struct {
 	DisableBatching bool
 	// BatchLinger is the auto-flush window when batching (default 10ms).
 	BatchLinger time.Duration
-	// BatchMaxMessages caps messages per BatchSend (default 32 when batching).
+	// BatchMaxMessages caps messages per BatchSend (Pulsar default 1000 when batching).
 	BatchMaxMessages int
-	// BatchMaxBytes caps total payload bytes per BatchSend (0 = unlimited).
+	// BatchMaxBytes caps total payload bytes per BatchSend (Pulsar default 128 KiB).
+	// `0` is replaced with that default when batching is on.
 	BatchMaxBytes int
 }
 
 const defaultBatchLinger = 10 * time.Millisecond
-const defaultBatchMaxMessages = 32
+const defaultBatchMaxMessages = 1000
+const defaultBatchMaxBytes = 128 * 1024
 
 func (c *Config) defaults() {
 	if c.MaxPending == 0 {
@@ -63,6 +65,9 @@ func (c *Config) defaults() {
 		}
 		if c.BatchMaxMessages <= 0 {
 			c.BatchMaxMessages = defaultBatchMaxMessages
+		}
+		if c.BatchMaxBytes <= 0 {
+			c.BatchMaxBytes = defaultBatchMaxBytes
 		}
 	}
 	c.ServiceURL = dialAddr(c.ServiceURL)
@@ -91,8 +96,9 @@ func dialAddr(raw string) string {
 	return strings.TrimSuffix(s, "/")
 }
 
-// consumerInboxSize is the per-consumer Message queue depth on one Client session.
-const consumerInboxSize = 256
+// consumerInboxSize is the per-consumer Message queue depth on one Client session
+// (Pulsar `receiverQueueSize` default).
+const consumerInboxSize = 1000
 
 // Client is the open-message SDK entrypoint.
 type Client struct {
@@ -407,11 +413,12 @@ type MessageHeader struct {
 
 // Message is a delivered payload with MessageID (ledgerId, entryId[, batchIndex]).
 type Message struct {
-	LedgerID   uint64
-	EntryID    uint64
-	BatchIndex uint32
-	HasBatch   bool
-	Payload    []byte
+	LedgerID    uint64
+	EntryID     uint64
+	BatchIndex  uint32
+	HasBatch    bool
+	NumMessages uint32
+	Payload     []byte
 	// Header is the persisted message header (empty when the producer sent none).
 	Header MessageHeader
 	// Topic is the physical topic that delivered this message.
